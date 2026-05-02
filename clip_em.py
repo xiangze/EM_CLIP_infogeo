@@ -652,7 +652,130 @@ def ablation_em_modes(cfg_base: EMCLIPConfig, n_steps: int = 500):
         print(f"\n[{mode}] {results[mode]}")
     return results
 
+def make_smoke_config(**overrides) -> EMCLIPConfig:
+    """
+    CUDA OOM を避けるための最小構成。
+    GPU 2 GB 以下でも動作する。
+    デフォルトは open_clip を使わないフォールバック MLP を使用。
+
+    主な縮小点:
+      embed_dim   512 → 64   (埋め込み次元)
+      batch_size  256 → 8    (バッチサイズ: VRAM の主要因)
+      max_steps 10000 → 10   (ステップ数: smoke test は通過確認のみ)
+      warmup_steps 500 → 2
+      text_embed_dim 512 → 64
+      use_openai  True → False (ViT-B/32 をロードしない)
+    """
+    defaults = dict(
+        embed_dim=64,
+        text_embed_dim=64,
+        batch_size=8,
+        max_steps=10,
+        warmup_steps=2,
+        sinkhorn_iters=2,
+        use_openai=False,
+        use_modality_gap_reg=True,
+        lambda_gap=0.01,
+    )
+    defaults.update(overrides)
+    return EMCLIPConfig(**defaults)
+
+
+def smoke_test() -> dict:
+    """
+    全 EM モード (hard / sinkhorn / dual_temp) を最小構成で通過確認する。
+    forward → loss → backward が例外なく完了すれば合格。
+    --test フラグで呼ばれる。
+
+    確認項目:
+      - CLIPModel の forward パスでサイズ不一致が起きないこと
+      - EMAlignment の E-step / M-step が (N,N) 行列を正しく返すこと
+      - Trainer.train_step が loss / alignment / uniformity を返すこと
+      - ablation_em_modes が 3 モード分の結果を返すこと
+    """
+    import traceback
+
+    cfg = make_smoke_config()
+    torch.manual_seed(cfg.seed)
+    print("=" * 50)
+    print("Smoke test  (use_openai=False, batch=8, steps=10)")
+    print(f"device={cfg.device}  embed_dim={cfg.embed_dim}")
+    print("=" * 50)
+
+    results = {}
+    passed = 0
+
+    # ── 1. forward パス ──────────────────────────────────────
+    try:
+        model = CLIPModel(cfg)
+        images = torch.randn(cfg.batch_size, 3, 224, 224)
+        texts  = torch.randint(0, cfg.text_vocab_size, (cfg.batch_size, cfg.max_seq_len))
+        z_I, z_T = model(images.to(cfg.device), texts.to(cfg.device))
+        logits = z_I @ z_T.T
+        assert logits.shape == (cfg.batch_size, cfg.batch_size), \
+            f"logits shape mismatch: {logits.shape}"
+        print(f"[PASS] forward  z_I={tuple(z_I.shape)}  logits={tuple(logits.shape)}")
+        passed += 1
+    except Exception:
+        print("[FAIL] forward"); traceback.print_exc()
+
+    # ── 2. EMAlignment ──────────────────────────────────────
+    try:
+        em  = EMAlignment()
+        N   = cfg.batch_size
+        dev = torch.device(cfg.device)
+        Q_hard = em.e_step_hard(N, dev)
+        assert Q_hard.shape == (N, N)
+        dummy_logits = torch.randn(N, N, device=dev)
+        Q_sink = em.e_step_sinkhorn(dummy_logits, tau_E=0.25, n_iters=2)
+        assert Q_sink.shape == (N, N)
+        loss = em.m_step(dummy_logits, Q_sink, torch.tensor(0.07, device=dev))
+        assert loss.ndim == 0, "m_step should return scalar"
+        print(f"[PASS] EMAlignment  Q_sink={tuple(Q_sink.shape)}  loss={loss.item():.4f}")
+        passed += 1
+    except Exception:
+        print("[FAIL] EMAlignment"); traceback.print_exc()
+
+    # ── 3. Trainer.train_step (全モード) ─────────────────────
+    for mode in ("hard", "sinkhorn", "dual_temp"):
+        try:
+            cfg_m = make_smoke_config(em_mode=mode)
+            m     = CLIPModel(cfg_m)
+            t     = Trainer(m, cfg_m)
+            loader = get_demo_dataloader(cfg_m, n_samples=cfg_m.batch_size * 2)
+            imgs, txts = next(iter(loader))
+            info = t.train_step(imgs, txts)
+            assert "loss" in info and math.isfinite(info["loss"]), \
+                f"loss not finite: {info['loss']}"
+            print(f"[PASS] train_step [{mode}]  loss={info['loss']:.4f}  "
+                  f"align={info['alignment']:.4f}")
+            results[mode] = info
+            passed += 1
+        except Exception:
+            print(f"[FAIL] train_step [{mode}]"); traceback.print_exc()
+
+    # ── 4. ablation (超短縮版) ───────────────────────────────
+    try:
+        abl_cfg = make_smoke_config()
+        abl = ablation_em_modes(abl_cfg, n_steps=5)
+        assert set(abl.keys()) == {"hard", "sinkhorn", "dual_temp"}
+        print(f"[PASS] ablation_em_modes  keys={list(abl.keys())}")
+        passed += 1
+    except Exception:
+        print("[FAIL] ablation_em_modes"); traceback.print_exc()
+
+    total = 4 + 2   # forward + EMAlignment + 3 modes + ablation
+    print("=" * 50)
+    print(f"Smoke test complete: {passed}/{total} passed")
+    print("=" * 50)
+    return results
+
+
 def main(args):
+    if args.test:
+        # --test: CUDA OOM を回避した最小構成で smoke test のみ実行
+        return smoke_test()
+
     cfg = EMCLIPConfig(
         tau_M=0.07,
         tau_E=0.25,
@@ -673,13 +796,16 @@ def main(args):
 
     print("\n===== Ablation: EM modes =====")
     return ablation_em_modes(cfg, n_steps=300)
+
 if __name__ == "__main__":
     import argparse
     p = argparse.ArgumentParser(description="CLIP as em-algorithm  ")
     p.add_argument("--data_root",  type=str, default="./dataset")
     p.add_argument("--out_prefix", type=str, default="./result")
-    p.add_argument("--test", action="store_true")
-    args=p.parse_args()
-    with open(f"{args.out_prefix}/result.log","w") as fpw:
-        print(main(args),file=fpw)
+    p.add_argument("--test", action="store_true",
+                   help="smoke test: 最小パラメータで全パスを通過確認 (CUDA OOM 回避)")
+    args = p.parse_args()
+    import os; os.makedirs(args.out_prefix, exist_ok=True)
+    with open(f"{args.out_prefix}/result.log", "w") as fpw:
+        print(main(args), file=fpw)
 
